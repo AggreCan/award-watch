@@ -1,4 +1,4 @@
-Last successful refresh: 2026-12-04 17:31 UTC
+Last successful refresh: 2026-12-04 21:24 UTC
 
 Audience roll-up: rolled up
 
@@ -8,7 +8,7 @@ Search Console by page and query: up to date
 
 Index sample: up to date
 
-IndexNow: submitted 176 URLs
+IndexNow: submitted 196 URLs
 
 Search database: synced
 
