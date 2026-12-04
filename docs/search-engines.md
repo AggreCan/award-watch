@@ -1252,11 +1252,28 @@ Rewrites or Replace insecure JavaScript libraries, so if the tag is missing
 at the edge while the site's tests pass, turn those off in the zone (the
 pages carry no email address to hide).
 
+Bot Fight Mode is on for the zone (seen 2026-12-04). It always brings
+JavaScript Detections, and Cloudflare strips the ETag from every HTML
+response that script is inserted into. On 2026-12-04 the check above
+showed no tag, and a page fetched with plain curl or a browser's headers
+carried `/cdn-cgi/challenge-platform/scripts/jsd/main.js` near its end, so
+the check cannot pass while Bot Fight Mode is on. The smoke test tells that
+script from a challenge page by `_cf_chl_opt` and the challenge's own
+script under `/cdn-cgi/challenge-platform/h/<letter>/orchestrate/`, which
+the zone's challenge page carried that day and its ordinary pages did not
+(`resilience.CHALLENGE_MARKERS`, `resilience.CHALLENGE_SCRIPT_RE`).
+
 ## Sources (read 2026-10-18)
 
 - Cloudflare and ETags (weak ETags kept unless Email Obfuscation, Automatic
   HTTPS Rewrites or Replace insecure JavaScript libraries is on), read
   2026-10-25: `developers.cloudflare.com/cache/reference/etag-headers/`
+
+- Cloudflare JavaScript Detections (strips ETags from HTML responses where
+  it is injected; always on, and not skippable by WAF custom rules, under Bot
+  Fight Mode), read 2026-12-04:
+  `developers.cloudflare.com/cloudflare-challenges/challenge-types/javascript-detections/`
+  and `developers.cloudflare.com/bots/get-started/bot-fight-mode/`
 
 - IndexNow protocol (the endpoint, the request body, 10,000 URLs a request,
   the key file at the root, the answers 200, 202, 400, 403, 422 and 429),

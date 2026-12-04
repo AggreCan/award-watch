@@ -396,6 +396,58 @@ def test_the_edge_refusing_the_runner_is_unverifiable_never_broken(answer):
     assert "from the edge" in result["detail"]
 
 
+# The part of the script Bot Fight Mode's JavaScript Detections put into every page of the live site that names the
+# script (2026-12-04; the iframe and origin code left out, the ray shortened), and the parts of the zone's managed
+# challenge page the detector reads (the same day).
+DETECTIONS = ("<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);"
+              "if(b){var d=b.createElement('script');d.innerHTML=\"window.__CF$cv$params={r:'a64901c6',t:'MTc5'};"
+              "var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a64901c6',a=document.createElement('script');"
+              "a.src=u;document.getElementsByTagName('head')[0].appendChild(a);\";"
+              "b.getElementsByTagName('head')[0].appendChild(d)}}})();</script>")
+CHALLENGE_PATH = "/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"
+CHALLENGE_PAGE = ("<!DOCTYPE html><html lang=\"en-US\"><head><title>Just a moment...</title></head><body><script>"
+                  "(function(){window._cf_chl_opt = {cFPWv: 'g',cType: 'managed'};var a = document.createElement('script');"
+                  f"a.src = '{CHALLENGE_PATH}?ray=a64901c6';"
+                  "document.getElementsByTagName('head')[0].appendChild(a);}());</script></body></html>")
+
+
+def short_page(status=200, script=DETECTIONS):
+    """A page short enough to put the script inside the 20,000 characters the detector reads."""
+    return Resp(status, f"<html><body>Data as of {DATA_DATE}{script}</body></html>")
+
+
+def test_a_page_carrying_the_detections_script_is_not_a_challenge():
+    short = short_page()
+    assert resilience._challenge(short, short.text) is False
+    result, waits = run_smoke(site(**{p: short for p in PATHS}))
+    assert (result["verdict"], waits) == ("ok", [20])
+    # Any script under /cdn-cgi/challenge-platform/h/ that is not a challenge's orchestrate script is no marker.
+    other = short_page(script="<script src='/cdn-cgi/challenge-platform/h/b/scripts/jsd/62ec4f06/main.js'></script>")
+    assert resilience._challenge(other, other.text) is False
+
+
+def test_a_5xx_carrying_the_detections_script_is_still_broken():
+    # The harm a marker matching the script would do: the Worker's 5xx read as the edge, which never rolls back.
+    result, _ = run_smoke(site(**{"/tenders": [short_page(500), short_page(500)]}))
+    assert result["verdict"] == "broken"
+    assert result["detail"] == "/tenders answered 500 and 500"
+
+
+def test_the_zones_challenge_page_is_still_a_challenge():
+    assert resilience._challenge(Resp(403, CHALLENGE_PAGE), CHALLENGE_PAGE) is True
+    # Without its title, either remaining marker still tells it from a page carrying the detections script.
+    untitled = CHALLENGE_PAGE.replace("Just a moment...", "")
+    for kept, gone in (("_cf_chl_opt", CHALLENGE_PATH), (CHALLENGE_PATH, "_cf_chl_opt")):
+        bare = untitled.replace(gone, "")
+        assert kept in bare and resilience._challenge(Resp(403, bare), bare) is True
+    # With all three gone the markers find nothing (a 403 alone still reads as the edge in judge_answer).
+    stripped = untitled.replace("_cf_chl_opt", "").replace(CHALLENGE_PATH, "")
+    assert resilience._challenge(Resp(403, stripped), stripped) is False
+    # Under Attack Mode answers 503, which only the markers tell from the Worker's own 5xx.
+    result, _ = run_smoke(FakeHttp({BASE + p: Resp(503, untitled) for p in PATHS}))
+    assert result["verdict"] == "unverifiable" and "from the edge" in result["detail"]
+
+
 def test_a_missing_data_date_or_a_strange_answer_is_unverifiable():
     stale, _ = run_smoke(site(**{"/data": page("2026-10-21")}))
     assert stale["verdict"] == "unverifiable" and "/data: 200 without the data date 2026-10-22" in stale["detail"]

@@ -269,8 +269,19 @@ SMOKE_TIMEOUT_S = 30.0
 ORG_ID_RE = re.compile(r"^org-[0-9a-f]{10}$")
 # Text of Cloudflare's challenge and block pages. The edge answers a challenge
 # with 403 or, in Under Attack Mode, 503; neither says anything about the Worker.
-CHALLENGE_MARKERS = ("cf-chl", "challenge-platform", "just a moment...", "attention required! | cloudflare",
+# A challenge page also sets window._cf_chl_opt and loads its script from
+# /cdn-cgi/challenge-platform/h/<letter>/orchestrate/ (both seen on this
+# zone's managed challenge, 2026-12-04). Bot Fight Mode (the operator's
+# choice, live by 2026-12-04) puts JavaScript Detections' script, also under
+# /cdn-cgi/challenge-platform/, into every HTML page, so the path counts only
+# with /orchestrate/, and a bare "challenge-platform" is no marker: it would
+# read any page short enough to have that script inside the 20,000 characters
+# _challenge reads as the edge, a 5xx page included, which then never rolls
+# back. (No page of the site is that short today: the layout alone runs past
+# 27,000 characters before the nav.)
+CHALLENGE_MARKERS = ("cf-chl", "_cf_chl_opt", "just a moment...", "attention required! | cloudflare",
                      "cf-error-details", "sorry, you have been blocked")
+CHALLENGE_SCRIPT_RE = re.compile(r"/cdn-cgi/challenge-platform/h/[a-z0-9]+/orchestrate/")
 MAX_BODY = 2_000_000
 # The zone's custom rule challenges a client that is not a verified crawler on the data pages (/overview, /tenders, a
 # profile among the smoke pages), and a runner's network changes from night to night (2026-11-26: three of the five
@@ -321,7 +332,7 @@ def _challenge(resp: Any, body: str) -> bool:
     if headers.get("cf-mitigated") == "challenge":
         return True
     low = body[:20_000].lower()
-    return any(m in low for m in CHALLENGE_MARKERS)
+    return any(m in low for m in CHALLENGE_MARKERS) or CHALLENGE_SCRIPT_RE.search(low) is not None
 
 
 def judge_answer(path: str, status: int, body: str, challenge: bool, data_date: str | None) -> Attempt:
