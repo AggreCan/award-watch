@@ -47,9 +47,16 @@ or a 5xx says the host refused or failed tonight, not that the page is gone,
 and no answer at all is counted apart. Each check is a row of link_checks
 (schema.sql), kept RETENTION_DAYS days; data/out/links/last_outcome.txt
 reads "checked N, M broken", and broken.json lists the broken links with
-their kinds and record references for the run status (nightly.py) and the
-item needing attention (resilience.py). The site keeps its own links
-whatever the answer, since a government page may come back.
+their kinds and record references for the run status (nightly.py). The site
+keeps its own links whatever the answer, since a government page may come
+back.
+
+A record whose page is found gone goes into links_gone the first night.
+The run status names it, by kind and reference and without its address,
+until the site's daily check has mailed it once (nightly.gone_since_check),
+so no email carries a dead link or names a record twice. A broken link never fails the run, except where most of one kind's
+links to one host broke in one night (resilience.scheme_item): that says
+the address the site builds changed, which is ours to fix.
 """
 
 from __future__ import annotations
@@ -382,6 +389,29 @@ def _parse(stamp: str) -> datetime:
     return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
 
 
+def note_gone(conn: sqlite3.Connection, checks: list[Check], data_date: str, checked_at: str) -> set[tuple[str, str]]:
+    """Record in links_gone each record whose page answered 404 or 410, and return the (kind, record_ref) of
+    those this run found gone first, in either language (marked first in broken.json, for the operator). The
+    notice reads links_gone itself (nightly.gone_since_check), so what it names does not depend on this draw.
+
+    The broken rows link_checks still holds are written first, earliest first, so a record found gone before
+    links_gone existed keeps the night it was found."""
+    with conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO links_gone (kind, record_ref, url, status, found_at, data_date) "
+            "SELECT kind, record_ref, url, status, checked_at, data_date FROM link_checks "
+            f"WHERE status IN ({', '.join(str(s) for s in sorted(BROKEN))}) ORDER BY checked_at, id")
+        conn.executemany(
+            "INSERT OR IGNORE INTO links_gone (kind, record_ref, url, status, found_at, data_date) VALUES (?, ?, ?, ?, ?, ?)",
+            [(c.link.kind, c.link.ref, c.link.url, c.status, checked_at, data_date) for c in checks if c.broken])
+    first: set[tuple[str, str]] = set()
+    for key in dict.fromkeys((c.link.kind, c.link.ref) for c in checks if c.broken):
+        row = conn.execute("SELECT found_at FROM links_gone WHERE kind = ? AND record_ref = ?", key).fetchone()
+        if row is not None and row[0] == checked_at:
+            first.add(key)
+    return first
+
+
 def outcome_text(checks: list[Check], planned: int) -> str:
     """'checked N, M broken', with the links no answer came for and the ones the
     time budget left unchecked added only when there are any."""
@@ -395,13 +425,30 @@ def outcome_text(checks: list[Check], planned: int) -> str:
     return text
 
 
-def broken_record(checks: list[Check], data_date: str, checked_at: str) -> dict[str, Any]:
+def broken_record(checks: list[Check], data_date: str, checked_at: str,
+                  first: set[tuple[str, str]] | None = None) -> dict[str, Any]:
+    """broken.json: the broken links, each marked first when this run found its record gone first
+    (note_gone), and by kind and host ("tender achatscanada.canada.ca") the links that
+    answered and the broken ones among them, for the item that names a changed address scheme
+    (resilience.scheme_item). By host as well as kind, since a tender or award is checked on either
+    language's host and one host can change its addresses alone."""
+    first = first or set()
+    by_host: dict[str, dict[str, int]] = {}
+    for c in checks:
+        if c.status is None:
+            continue
+        counts = by_host.setdefault(f"{c.link.kind} {urlsplit(c.link.url).hostname or ''}".strip(),
+                                    {"answered": 0, "broken": 0})
+        counts["answered"] += 1
+        counts["broken"] += 1 if c.broken else 0
     return {
         "data_date": data_date,
         "checked_at": checked_at,
         "checked": len(checks),
-        "broken": [{"kind": c.link.kind, "ref": c.link.ref, "url": c.link.url, "status": c.status}
+        "broken": [{"kind": c.link.kind, "ref": c.link.ref, "url": c.link.url, "status": c.status,
+                    "first": (c.link.kind, c.link.ref) in first}
                    for c in checks if c.broken],
+        "by_host": by_host,
     }
 
 
@@ -418,7 +465,8 @@ def run(conn: sqlite3.Connection, out_dir: Path, session: Any, *, data_date: str
     checks = check_all(session, links, budget=budget, sleep=sleep, clock=clock)
     checked_at = now or now_iso()
     dropped = record(conn, checks, day, checked_at)
-    result = broken_record(checks, day, checked_at)
+    first = note_gone(conn, checks, day, checked_at)
+    result = broken_record(checks, day, checked_at, first)
     (out_dir / BROKEN_FILE).write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
     outcome = outcome_text(checks, len(links))
     (out_dir / OUTCOME).write_text(outcome + "\n", encoding="utf-8")
@@ -455,5 +503,6 @@ def command(args: argparse.Namespace) -> int:
         conn.close()
     print(f"{COMMAND}: {result['outcome']}")
     for b in result["broken"]:
-        print(f"{COMMAND}: broken: {b['kind']} {b['ref']} ({b['status']}) {b['url']}")
+        seen = "first found by this run" if b["first"] else "found before"
+        print(f"{COMMAND}: broken: {b['kind']} {b['ref']} ({b['status']}, {seen}) {b['url']}")
     return 0

@@ -15,7 +15,7 @@ from datetime import date, datetime, timezone
 
 import pytest
 
-from awardwatch_pipeline import nightly, organizations, resilience
+from awardwatch_pipeline import config, nightly, organizations, resilience
 from awardwatch_pipeline.db import connect, log_run
 
 NOW = "2026-10-18T00:00:00Z"
@@ -416,7 +416,7 @@ def test_status_has_exactly_the_fields_the_site_and_the_gate_read(tmp_path):
     make_db(db)
     status = nightly.run_status(db, "2000-01-01T00:00:00Z", {"problems": []}, {"deploy": "success"})
     assert set(status) == {"run_at", "run_started", "stages", "steps", "search_sync", "records_sync", "intraday_lookup", "intraday_prune",
-                           "intraday_lookup_bytes", "link_sample", "link_sample_broken", "organization_review",
+                           "intraday_lookup_bytes", "link_sample", "link_sample_broken", "link_sample_gone", "link_sample_hosts", "organization_review",
                            "views_rollup", "search_console", "search_console_detail", "index_sample",
                            "views_report", "indexnow", "funnel", "accounts_backup",
                            "tests", "downloads_prune", "interest", "restore", "smoke", "smoke_detail",
@@ -1131,49 +1131,103 @@ def test_the_workflow_saves_the_lookup_after_a_good_deploy_and_prunes_every_nigh
 # -- the nightly link sample (link_sample.py, docs/link-sampling.md) ---------------------------
 
 
-def broken_links(n):
+def broken_links(n, first=True):
     return [{"kind": "award", "ref": f"cb-{i}", "url": f"https://canadabuys.canada.ca/en/tender-opportunities/award-notice/cb-{i}",
-             "status": 404 if i % 2 else 410} for i in range(n)]
+             "status": 404 if i % 2 else 410, "first": first} for i in range(n)]
 
 
-def test_the_link_sample_lands_in_the_status_and_a_broken_link_needs_attention(tmp_path):
+def gone_row(db, kind, ref, found_at):
+    conn = sqlite3.connect(db)
+    conn.execute("INSERT INTO links_gone (kind, record_ref, url, status, found_at, data_date) VALUES (?, ?, ?, 404, ?, ?)",
+                 (kind, ref, f"https://canadabuys.canada.ca/en/tender-opportunities/award-notice/{ref}", found_at,
+                  found_at[:10]))
+    conn.commit()
+    conn.close()
+
+
+def test_the_link_sample_lands_in_the_status_and_a_gone_record_is_named_once_without_its_address(tmp_path):
     db = tmp_path / "awardwatch.sqlite"
     make_db(db)
+    noon = datetime(2026, 12, 5, 12, 50, tzinfo=timezone.utc)
 
-    def status(**kw):
-        return nightly.run_status(db, "2000-01-01T00:00:00Z", {"problems": []}, {"deploy": "success"}, **kw)
+    def status(now=noon, **kw):
+        return nightly.run_status(db, "2000-01-01T00:00:00Z", {"problems": []}, {"deploy": "success"}, now, **kw)
 
     quiet = status()
-    assert (quiet["link_sample"], quiet["link_sample_broken"], quiet["notices"]) == ("not run", [], [])
+    assert (quiet["link_sample"], quiet["link_sample_broken"], quiet["link_sample_gone"], quiet["link_sample_hosts"],
+            quiet["notices"]) == ("not run", [], [], {}, [])
     clean = status(link_sample="checked 40, 0 broken", link_sample_broken=[])
     assert clean["link_sample"] == "checked 40, 0 broken" and clean["notices"] == []
     assert resilience.attention_items(clean) == []
-    # Broken links: one notice (the daily check's email line) and one item naming ten of them; the run stays ok.
-    found = status(link_sample="checked 40, 12 broken", link_sample_broken=broken_links(12))
+    # Twelve records found gone since the 06:00 check (the first at 06:00 itself), one just before it.
+    gone_row(db, "award", "cb-old", "2026-12-05T05:59:59Z")
+    gone_row(db, "award", "cb-0", "2026-12-05T06:00:00Z")
+    for i in range(1, 12):
+        gone_row(db, "award", f"cb-{i}", f"2026-12-05T12:{i:02d}:00Z")
+    found = status(link_sample="checked 40, 12 broken", link_sample_broken=broken_links(12),
+                   link_sample_hosts={"award canadabuys.canada.ca": {"answered": 20, "broken": 12},
+                                      "grant search.open.canada.ca": {"answered": 3, "broken": 0}})
     assert found["ok"] is True and len(found["link_sample_broken"]) == 12
-    assert found["notices"] == [{"source": "link_sample", "detail": nightly.LINK_BROKEN_NOTICE.format(n=12)}]
-    [item] = resilience.attention_items(found)
-    assert item.startswith("Outbound links: 12 sampled government links answered 404 or 410")
-    assert "award cb-9 (404)" in item and "cb-10" not in item
-    assert item.endswith("; and 2 more in status.json (link_sample_broken)")
+    assert found["link_sample_gone"] == [{"kind": "award", "ref": f"cb-{i}"} for i in range(12)]
+    [notice] = found["notices"]
+    assert notice["source"] == "link_sample"
+    assert notice["detail"] == nightly.LINK_GONE_NOTICE.format(
+        named="; ".join(f"award cb-{i}" for i in range(10)) + "; and 2 more in status.json (link_sample_gone)")
+    assert "https://" not in notice["detail"] and "cb-10" not in notice["detail"] and "cb-old" not in notice["detail"]
+    assert resilience.attention_items(found) == []
+    # A later run before the next check names them again, whatever it drew and with no sample at all: the check
+    # reads the last status written, whichever run wrote it (a retry, or a run by hand past midnight).
+    late = status(now=datetime(2026, 12, 6, 0, 23, tzinfo=timezone.utc), link_sample="not run")
+    assert [n["detail"] for n in late["notices"]] == [notice["detail"]]
+    # After the check: in its email already, named nowhere.
+    after = status(now=datetime(2026, 12, 6, 12, 50, tzinfo=timezone.utc), link_sample="checked 40, 2 broken",
+                   link_sample_broken=broken_links(2, first=False))
+    assert after["link_sample_gone"] == [] and after["notices"] == [] and resilience.attention_items(after) == []
+    assert nightly.check_window_start(datetime(2026, 12, 6, 5, 59, tzinfo=timezone.utc)) == \
+        datetime(2026, 12, 5, 6, 0, tzinfo=timezone.utc)
+    assert nightly.check_window_start(datetime(2026, 12, 6, 6, 0, tzinfo=timezone.utc)) == \
+        datetime(2026, 12, 6, 6, 0, tzinfo=timezone.utc)
+    # The pipeline's hour is the Worker's cron.
+    watchdog = (Path(__file__).resolve().parents[2] / "site" / "src" / "watchdog.ts").read_text(encoding="utf-8")
+    assert f'WATCHDOG_CRON = "0 {config.DAILY_CHECK_HOUR_UTC} * * *";' in watchdog
+    # One record found in both languages is one name.
+    assert nightly.gone_notice([{"kind": "award", "ref": "cb-0"}] * 2) == nightly.LINK_GONE_NOTICE.format(named="award cb-0")
     # A sample that did not finish is a notice and nothing more.
-    failed = status(link_sample="failed")
+    failed = status(now=datetime(2026, 12, 6, 12, 50, tzinfo=timezone.utc), link_sample="failed")
     assert failed["notices"] == [{"source": "link_sample", "detail": nightly.LINK_FAILED_NOTICE}]
     assert failed["ok"] is True and resilience.attention_items(failed) == []
     # Never more than one line for the email, and never more links than the status keeps.
-    both = status(link_sample="failed", link_sample_broken=broken_links(nightly.BROKEN_KEPT + 5))
-    assert [n["detail"] for n in both["notices"]] == [nightly.LINK_BROKEN_NOTICE.format(n=nightly.BROKEN_KEPT)]
-    assert len(both["link_sample_broken"]) == nightly.BROKEN_KEPT
-    # The command reads the two files the step writes.
+    many = status(link_sample="failed", link_sample_broken=broken_links(nightly.BROKEN_KEPT + 5))
+    assert len(many["notices"]) == 1 and many["notices"][0]["detail"].startswith("no longer found at the source")
+    assert len(many["link_sample_broken"]) == nightly.BROKEN_KEPT
+    # No database, or one without the table: nothing named, and no fault.
+    bare = tmp_path / "bare.sqlite"
+    sqlite3.connect(bare).close()
+    assert nightly.gone_since_check(tmp_path / "missing.sqlite", noon) == [] and nightly.gone_since_check(bare, noon) == []
+    # The command reads the two files the step writes (a database with no record gone, so the clock does not matter).
+    fresh = tmp_path / "fresh.sqlite"
+    make_db(fresh)
     outcome, broken = tmp_path / "last_outcome.txt", tmp_path / "broken.json"
     outcome.write_text("checked 40, 1 broken\n", encoding="utf-8")
-    broken.write_text(json.dumps({"data_date": "2026-11-04", "checked": 40, "broken": broken_links(1)}), encoding="utf-8")
+    hosts = {"award canadabuys.canada.ca": {"answered": 4, "broken": 1}}
+    broken.write_text(json.dumps({"data_date": "2026-11-04", "checked": 40, "broken": broken_links(1), "by_host": hosts}),
+                      encoding="utf-8")
     out = tmp_path / "status.json"
-    assert nightly.main(["status", "--db", str(db), "--link-sample-outcome", str(outcome),
+    assert nightly.main(["status", "--db", str(fresh), "--link-sample-outcome", str(outcome),
                          "--link-sample-broken", str(broken), "--out", str(out)]) == 0
     written = json.loads(out.read_text(encoding="utf-8"))
     assert written["link_sample"] == "checked 40, 1 broken" and written["link_sample_broken"] == broken_links(1)
-    assert [n["source"] for n in written["notices"]] == ["link_sample"]
+    assert (written["link_sample_hosts"], written["link_sample_gone"]) == (hosts, [])
+    assert [n["source"] for n in written["notices"]] == []
+
+
+def test_the_status_keeps_only_well_formed_counts_by_kind_and_host():
+    assert nightly.link_hosts(None) == {} and nightly.link_hosts([1]) == {}
+    assert nightly.link_hosts({
+        "tender canadabuys.canada.ca": {"answered": 4, "broken": 2}, "award x": {"answered": 2, "broken": 3},
+        "grant x": {"answered": True, "broken": 0}, "contract x": {"answered": "7", "broken": 0}, "": {"answered": 1, "broken": 0},
+        "x" * 101: {"answered": 1, "broken": 0}, "lobbying x": [1, 0], "portal x": {"answered": 4, "broken": -1}}) == {
+        "tender canadabuys.canada.ca": {"answered": 4, "broken": 2}}
 
 
 def test_the_status_takes_only_well_formed_broken_links(tmp_path):
@@ -1186,6 +1240,10 @@ def test_the_status_takes_only_well_formed_broken_links(tmp_path):
     ]
     path.write_text(json.dumps({"broken": [good, *odd]}), encoding="utf-8")
     assert nightly.read_broken_links(str(path)) == [good]
+    # first is true only when written so: an older file or an odd value names nothing a second time.
+    path.write_text(json.dumps({"broken": [{**good, "first": 1}, {k: v for k, v in good.items() if k != "first"}]}),
+                    encoding="utf-8")
+    assert [b["first"] for b in nightly.read_broken_links(str(path))] == [False, False]
     for body in ("{", "[]", '{"broken": {}}', '{"broken": null}'):
         path.write_text(body, encoding="utf-8")
         assert nightly.read_broken_links(str(path)) == [], body

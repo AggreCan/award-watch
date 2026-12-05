@@ -29,7 +29,7 @@ import {
   AGREEMENT_MAX, HOLDER_ROWS_MAX, HOLDERS_CSV_MAX, INSTRUMENT_CSV_MAX, INSTRUMENT_ORDERS, INSTRUMENT_PAGE_ROWS, OTHER_REGIONS, REGION_ALIASES,
   TYPE_CODES, TYPES_BY_ACRONYM, WITHIN_DAYS,
   activeFilters, callsOf, commodityList, daysLeft, filterInstruments, instrumentPath, instrumentQueryString, isAgreement, loadInstrumentIndex,
-  readHoldersCsv, readInstrument, readInstrumentQuery, sortInstruments, type Calls, type HeldInstrument, type HoldersPart,
+  readHoldersCsv, readInstrument, readInstrumentQuery, sortInstruments, untailed, type Calls, type HeldInstrument, type HoldersPart,
   type InstrumentIndex, type InstrumentQuery, type InstrumentRow, type Named, type ProfileInstruments, type Row, type TenderInstrument,
   type TypeCode, type Within,
 } from "../instruments";
@@ -494,6 +494,13 @@ async function instrumentPage(c: Context<AppEnv>, agreement: string): Promise<Re
   if (read.state !== "ready") return unavailable(c, lang, stats.data_as_of, agreement, read.state);
   const d = read.rows[0]?.[0];
   if (!d) {
+    // An address with a tail the file no longer gives (a link in an earlier watch email) answers with the
+    // instrument's number now; a number the database still holds with its tail is shown as it is.
+    const moved = untailed(agreement);
+    if (moved) {
+      c.header("Cache-Control", "public, max-age=300");
+      return c.redirect(`${instrumentPath(moved)}${new URL(c.req.url).search}`, 301);
+    }
     return page(
       c,
       <Layout lang={lang} title={t(lang, "instrument.not_found")} dataAsOf={stats.data_as_of}>

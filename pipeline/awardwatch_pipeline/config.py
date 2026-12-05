@@ -31,6 +31,10 @@ PACKAGE_DATA = Path(__file__).resolve().parent / "data"
 SITE_URL = os.environ.get("AWARDWATCH_SITE_URL", "https://awardwatch.example")
 CONTACT = os.environ.get("AWARDWATCH_CONTACT", f"{SITE_URL}/corrections")
 USER_AGENT = f"AwardWatch/{__version__} (+{SITE_URL}; {CONTACT})"
+# The hour (UTC) of the site's daily check (WATCHDOG_CRON in site/src/watchdog.ts), which mails the notices of the
+# last run status written before it. A record whose page is found gone is named by every status written until the
+# next check (nightly.gone_since_check), so one check's email names it.
+DAILY_CHECK_HOUR_UTC = 6
 
 # Every source is a bulk file on an open-data host: one request per second per
 # host, and no host has asked for more. A host that publishes a crawl delay

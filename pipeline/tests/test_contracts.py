@@ -282,6 +282,10 @@ def test_a_copy_refused_for_its_layout_is_not_downloaded_again_until_it_changes(
     with pytest.raises(contracts.LayoutError, match="owner_org"):
         contracts.run(conn, client, now="2026-11-07T03:00:00Z", work_dir=tmp_path / "w")
     assert by_ref(conn) == before
+    # Stored with this stage's layout, "". A refusal stored before rejected_layout existed holds the same way.
+    assert get_meta(conn, "contracts:rejected_layout") == ""
+    conn.execute("DELETE FROM meta WHERE key = 'contracts:rejected_layout'")
+    conn.commit()
     # The retry the same day sends the refused copy's validators; a 304 fails again without a download.
     client.fake_session.mapping[URL] = FakeResponse(304)
     with pytest.raises(contracts.LayoutError, match="has not changed"):

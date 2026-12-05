@@ -122,7 +122,7 @@ import re
 import shutil
 import sqlite3
 import sys
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -199,11 +199,14 @@ INDEX_SAMPLE_NOTICES = {
 RECORDS_NOTICE = "the records database is not created yet, so the analytics views answer unavailable; docs/analytics.md has the steps"
 
 # The nightly link sample (link_sample.py, docs/link-sampling.md): the line
-# the daily check's email carries when a sampled link answered 404 or 410
-# (the item needing attention lists them), and the notice for a sample that
-# did not finish. BROKEN_KEPT bounds the list status.json carries; a night's
-# sample is 40 links.
-LINK_BROKEN_NOTICE = "{n} of tonight's sampled government links answered 404 or 410; the run-attention issue lists the addresses"
+# naming the records whose government page was found gone (404 or 410) since
+# the daily check last read a status (gone_since_check), without their
+# addresses, so no email carries a dead link and one email names each record
+# (links_gone); and the notice for a sample that did not finish. GONE_NAMED
+# bounds the records the line names; BROKEN_KEPT the lists status.json
+# carries; a night's sample is 40 links.
+LINK_GONE_NOTICE = "no longer found at the source (404 or 410), named this once: {named}"
+GONE_NAMED = 10
 # A smoke test that could not confirm every page (unverifiable): never a rollback, but said, since a page answering
 # from the edge goes unchecked. The detail is in smoke_detail.
 SMOKE_NOTICE = ("the check of the live site after the deploy could not confirm every page (smoke_detail names them); "
@@ -687,6 +690,7 @@ def run_status(
     intraday_lookup: str | None = None, intraday_prune: str | None = None,
     intraday_lookup_bytes: int | None = None,
     link_sample: str | None = None, link_sample_broken: list[dict[str, Any]] | None = None,
+    link_sample_hosts: dict[str, dict[str, int]] | None = None,
     org_review: str | None = None, org_review_record: dict[str, Any] | None = None,
     funnel: str | None = None, accounts_backup: str | None = None, tests: Any = None,
     search_detail: str | None = None, index_sample: str | None = None,
@@ -746,13 +750,20 @@ def run_status(
     item needing attention, as for the search sync; "no database" a notice.
 
     link_sample is the nightly link sample's outcome (link_sample.py: "checked
-    N, M broken", "failed", or "not run"), and link_sample_broken the links
-    it found answering 404 or 410 (read_broken_links of its broken.json),
-    each with its kind, record reference, address and status. A broken link
-    is an item needing attention (resilience.attention_items lists up to ten)
-    and one notice, the daily check's email line; it never marks the run not
-    ok, since the site published what it should and a retry would find the
-    same pages missing. A failed sample is a notice.
+    N, M broken", "failed", or "not run"), link_sample_broken the links it
+    found answering 404 or 410 (read_broken_links of its broken.json), each
+    with its kind, record reference, address, status and whether this run
+    found its record gone first, and link_sample_hosts the links that
+    answered and broke, by kind and host (read_link_hosts).
+    link_sample_gone is read from the database: the records found gone since
+    the daily check last read a status (gone_since_check), by this run or an
+    earlier one, drawn tonight or not. They make one notice, the daily
+    check's email line, naming them without their addresses
+    (LINK_GONE_NOTICE), so the status the check reads names each record
+    once. A broken link is an item needing attention only where most of
+    one kind's links to one host broke (resilience.scheme_item), and
+    never marks the run not ok, since the site published what it should and
+    a retry would find the same pages missing. A failed sample is a notice.
 
     org_review is the semi-monthly organization review's outcome ("saved",
     "failed", "no file", "not due"; "not run" when the step did not run) and
@@ -857,10 +868,14 @@ def run_status(
     if not (isinstance(saved_bytes, int) and not isinstance(saved_bytes, bool) and saved_bytes >= 0):
         saved_bytes = None
     broken = [dict(b) for b in link_sample_broken or []][:BROKEN_KEPT]
-    # One line in the daily check's email at most: the broken links when the
-    # sample found any (a run stopped after writing them still found them),
-    # else a sample that did not finish.
-    link_notices = ([{"source": "link_sample", "detail": LINK_BROKEN_NOTICE.format(n=len(broken))}] if broken
+    # One line in the daily check's email at most: the records found gone
+    # since the last check when there are any (read from links_gone, so a run
+    # that drew none of them or ran no sample still names them), else a sample
+    # that did not finish. A record found before the last check is not named
+    # again.
+    gone_records = gone_since_check(db, now or datetime.now(timezone.utc))
+    gone = gone_notice(gone_records)
+    link_notices = ([{"source": "link_sample", "detail": gone}] if gone
                     else [{"source": "link_sample", "detail": LINK_FAILED_NOTICE}] if link_sample == "failed" else [])
     review_notice = org_review_notice(org_review, org_review_record)
     ahead = resilience.databases_ahead({"search_sync": search, "records_sync": records, "steps": steps,
@@ -881,10 +896,13 @@ def run_status(
         # The bytes of the lookup saved tonight, beside intraday_lookup (the
         # daily check's bound reads it); null when none was saved.
         "intraday_lookup_bytes": saved_bytes,
-        # The nightly link sample (link_sample.py): its outcome, and the links
-        # that answered 404 or 410, which the attention item lists.
+        # The nightly link sample (link_sample.py): its outcome, the links that
+        # answered 404 or 410, and by kind and host the links that answered and
+        # broke, which the item for a changed address scheme reads.
         "link_sample": link_sample or "not run",
         "link_sample_broken": broken,
+        "link_sample_gone": gone_records,
+        "link_sample_hosts": link_hosts(link_sample_hosts),
         # The semi-monthly organization review's outcome; its counts are a notice on a due night.
         "organization_review": org_review or "not run",
         "views_rollup": views or "not run",
@@ -1084,8 +1102,9 @@ def read_interest(path: str | None) -> dict[str, int] | None:
 
 def read_broken_links(path: str | None) -> list[dict[str, Any]]:
     """The broken links of the link sample's broken.json, each {kind, ref, url,
-    status} with status 404 or 410; [] when the file is missing or does not
-    read. An entry of another shape is left out rather than passed on."""
+    status, first} with status 404 or 410 and first true only where the file
+    says this run first found its record gone; [] when the file is missing or
+    does not read. An entry of another shape is left out rather than passed on."""
     data = _read_json(path)
     entries = data.get("broken") if isinstance(data, dict) else None
     if not isinstance(entries, list):
@@ -1097,8 +1116,75 @@ def read_broken_links(path: str | None) -> list[dict[str, Any]]:
         kind, ref, url, status = e.get("kind"), e.get("ref"), e.get("url"), e.get("status")
         if (isinstance(kind, str) and isinstance(ref, str) and isinstance(url, str) and url.startswith("https://")
                 and not isinstance(status, bool) and status in (404, 410)):
-            out.append({"kind": kind[:40], "ref": ref[:200], "url": url[:500], "status": status})
+            out.append({"kind": kind[:40], "ref": ref[:200], "url": url[:500], "status": status,
+                        "first": e.get("first") is True})
     return out[:BROKEN_KEPT]
+
+
+def read_link_hosts(path: str | None) -> dict[str, dict[str, int]]:
+    """The link sample's broken.json by_host: for each kind and host ("tender achatscanada.canada.ca"), the links
+    that answered and the broken among them."""
+    data = _read_json(path)
+    return link_hosts(data.get("by_host") if isinstance(data, dict) else None)
+
+
+def link_hosts(raw: Any) -> dict[str, dict[str, int]]:
+    """by_host kept only where it reads: a short name, two counts that are whole numbers, broken within answered."""
+    out: dict[str, dict[str, int]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for name, counts in raw.items():
+        if not (isinstance(name, str) and 0 < len(name) <= 100 and isinstance(counts, dict)):
+            continue
+        answered, broken = counts.get("answered"), counts.get("broken")
+        if all(isinstance(n, int) and not isinstance(n, bool) for n in (answered, broken)) and 0 <= broken <= answered:
+            out[name] = {"answered": answered, "broken": broken}
+    return out
+
+
+def check_window_start(now: datetime) -> datetime:
+    """The last daily check at or before now (config.DAILY_CHECK_HOUR_UTC): the start of the window whose gone
+    records the next check's email names."""
+    now = now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
+    start = now.replace(hour=config.DAILY_CHECK_HOUR_UTC, minute=0, second=0, microsecond=0)
+    return start if start <= now else start - timedelta(days=1)
+
+
+def gone_since_check(db: Path, now: datetime) -> list[dict[str, str]]:
+    """The records links_gone holds as found gone since the last daily check (found_at, an ISO time in UTC),
+    oldest first, at most BROKEN_KEPT, each {kind, ref}. Every status written until the next check names them,
+    so the status that check reads does, whichever run wrote it and whatever its sample drew; a record found
+    before the last check is in an email already. Read without writing; [] when the database or the table
+    cannot be read."""
+    if not db.is_file():
+        return []
+    since = check_window_start(now).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        try:
+            rows = conn.execute("SELECT kind, record_ref FROM links_gone WHERE found_at >= ? "
+                                "ORDER BY found_at, kind, record_ref LIMIT ?", (since, BROKEN_KEPT + 1)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    return [{"kind": str(k)[:40], "ref": str(r)[:200]} for k, r in rows][:BROKEN_KEPT]
+
+
+def gone_notice(gone: list[dict[str, Any]]) -> str | None:
+    """LINK_GONE_NOTICE naming each record found gone since the last daily check (gone_since_check) by its kind and
+    reference, at most GONE_NAMED; None when there is none. Never an address: the line goes to an email, and the
+    address no longer answers."""
+    named: list[str] = []
+    for g in gone:
+        name = f"{g.get('kind')} {g.get('ref')}"
+        if name not in named:
+            named.append(name)
+    if not named:
+        return None
+    rest = len(named) - GONE_NAMED
+    more = f"; and {rest} more in status.json (link_sample_gone)" if rest > 0 else ""
+    return LINK_GONE_NOTICE.format(named="; ".join(named[:GONE_NAMED]) + more)
 
 
 def tests_outcome(data: Any) -> dict[str, Any]:
@@ -1842,6 +1928,7 @@ def _status(args: argparse.Namespace) -> int:
                         intraday_lookup_bytes=read_byte_count(args.intraday_lookup_bytes),
                         link_sample=_read(args.link_sample_outcome),
                         link_sample_broken=read_broken_links(args.link_sample_broken),
+                        link_sample_hosts=read_link_hosts(args.link_sample_broken),
                         org_review=_read(args.org_review_outcome), org_review_record=_read_json(args.org_review_summary),
                         funnel=_read(args.funnel_outcome), accounts_backup=_read(args.accounts_backup_outcome),
                         tests=_read_json(args.tests), search_detail=_read(args.search_detail_outcome),

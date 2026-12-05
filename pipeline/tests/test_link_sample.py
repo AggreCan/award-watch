@@ -339,13 +339,53 @@ def test_a_run_writes_its_outcome_the_broken_links_and_the_rows(conn, tmp_path):
                              sleep=clock.sleep, clock=clock)
     assert (out / link_sample.OUTCOME).read_text(encoding="utf-8") == "checked 40, 2 broken\n"
     written = json.loads((out / link_sample.BROKEN_FILE).read_text(encoding="utf-8"))
+    by_host = written.pop("by_host")
     assert written == {"data_date": DAY, "checked_at": STAMP, "checked": 40, "broken": [
-        {"kind": "award", "ref": gone[0].ref, "url": gone[0].url, "status": 404},
-        {"kind": "award", "ref": gone[1].ref, "url": gone[1].url, "status": 410},
+        {"kind": "award", "ref": gone[0].ref, "url": gone[0].url, "status": 404, "first": True},
+        {"kind": "award", "ref": gone[1].ref, "url": gone[1].url, "status": 410, "first": True},
     ]}
+    assert sum(v["broken"] for k, v in by_host.items() if k.startswith("award ")) == 2
+    assert sum(v["answered"] for v in by_host.values()) == 40 and sum(v["broken"] for v in by_host.values()) == 2
+    assert {k.split(" ")[1] for k in by_host if k.startswith(("tender ", "award "))} == {
+        "canadabuys.canada.ca", "achatscanada.canada.ca"}
     assert result["outcome"] == "checked 40, 2 broken" and sum(result["drawn"].values()) == 40
     assert tuple(conn.execute("SELECT COUNT(*), COUNT(DISTINCT checked_at) FROM link_checks").fetchone()) == (40, 1)
     assert conn.execute("SELECT method FROM link_checks WHERE status = 410").fetchone()[0] == "GET"
+    assert [tuple(r) for r in conn.execute("SELECT kind, record_ref, status, found_at FROM links_gone ORDER BY status")] == [
+        ("award", gone[0].ref, 404, STAMP), ("award", gone[1].ref, 410, STAMP)]
+    # A retry of the night (the database the first run saved): found by an earlier run, so not first, and
+    # nothing new recorded. The notice reads links_gone itself (nightly.gone_since_check).
+    again = link_sample.run(conn, out, Session(script, clock), data_date=DAY, now="2026-11-04T20:40:00Z",
+                            sleep=clock.sleep, clock=clock)
+    assert [b["first"] for b in again["broken"]] == [False, False]
+    assert tuple(conn.execute("SELECT COUNT(*), MAX(found_at) FROM links_gone").fetchone()) == (2, STAMP)
+
+
+def test_a_record_gone_in_both_languages_is_first_found_once(conn):
+    en = link_sample.Link("tender", "cb-7", link_sample.tender_url("cb-7", "en"))
+    fr = link_sample.Link("tender", "cb-7", link_sample.tender_url("cb-7", "fr"))
+    assert link_sample.note_gone(conn, checks_of((en, 404), (fr, 410), (B, 200), (A, None)), DAY, STAMP) == {
+        ("tender", "cb-7")}
+    assert [tuple(r) for r in conn.execute("SELECT kind, record_ref, url, status FROM links_gone")] == [
+        ("tender", "cb-7", en.url, 404)]
+    # Weeks later, after link_checks dropped the night: still not first.
+    assert link_sample.note_gone(conn, checks_of((fr, 404)), "2026-12-30", "2026-12-30T13:00:00Z") == set()
+    record = link_sample.broken_record(checks_of((fr, 404), (B, 200), (A, None)), DAY, STAMP, set())
+    assert record["broken"] == [{"kind": "tender", "ref": "cb-7", "url": fr.url, "status": 404, "first": False}]
+    # No answer (A) is neither answered nor broken; counted by kind and host.
+    assert record["by_host"] == {"tender achatscanada.canada.ca": {"answered": 1, "broken": 1},
+                                 "contract search.open.canada.ca": {"answered": 1, "broken": 0}}
+
+
+def test_a_record_found_gone_before_the_table_existed_keeps_its_night(conn):
+    # A night before links_gone was written: its 404 is in link_checks alone (the record already reported then).
+    link_sample.record(conn, checks_of((A, 404), (B, 200)), "2026-11-01", "2026-11-01T13:10:00Z")
+    link_sample.record(conn, checks_of((A, 404)), "2026-11-02", "2026-11-02T13:10:00Z")
+    assert conn.execute("SELECT COUNT(*) FROM links_gone").fetchone()[0] == 0
+    assert link_sample.note_gone(conn, checks_of((A, 404), (B, 410)), DAY, STAMP) == {(B.kind, B.ref)}
+    assert [tuple(r) for r in conn.execute("SELECT kind, record_ref, status, found_at, data_date FROM links_gone "
+                                           "ORDER BY record_ref")] == [
+        ("tender", A.ref, 404, "2026-11-01T13:10:00Z", "2026-11-01"), ("contract", B.ref, 410, STAMP, DAY)]
 
 
 def test_a_run_that_stops_reads_as_failed_and_leaves_no_broken_list(conn, tmp_path, monkeypatch):
@@ -388,7 +428,7 @@ def test_the_command_seeds_by_the_data_date_and_exits_0_with_broken_links(tmp_pa
     assert (out / link_sample.OUTCOME).read_text(encoding="utf-8") == "checked 40, 1 broken\n"
     printed = capsys.readouterr().out
     assert "link-sample: checked 40, 1 broken" in printed
-    assert f"broken: {gone.kind} {gone.ref} (404) {gone.url}" in printed
+    assert f"broken: {gone.kind} {gone.ref} (404, first found by this run) {gone.url}" in printed
     # --size and --data-date draw another night again.
     assert cli.main([link_sample.COMMAND, "--db", str(db), "--out", str(out), "--size", "5",
                      "--data-date", "2026-11-01"]) == 0

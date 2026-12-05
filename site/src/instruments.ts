@@ -52,6 +52,15 @@ export function instrumentPath(agreement: string): string {
   return `/instruments/${encodeURIComponent(agreement)}`;
 }
 
+// The tail earlier files gave some agreement numbers (CW2306314-ACM_176664527), gone from the file of
+// 2026-12-04; the nightly moves those instruments to the number without it (pipeline sosa.RENUMBERED_RE).
+const RENUMBERED_RE = /^(.+)-ACM_\d+$/;
+
+// The number without that tail, or null when it has none.
+export function untailed(agreement: string): string | null {
+  return RENUMBERED_RE.exec(agreement)?.[1] ?? null;
+}
+
 // -- the static parts -------------------------------------------------------------
 
 export interface InstrumentRow {

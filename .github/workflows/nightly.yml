@@ -149,9 +149,11 @@
 #   intraday_prune: failed in the run status) and stops nothing: the intraday
 #   job keeps the lookup R2 has, and the site shows only the rows read since
 #   the data date whatever the prune did.
-# - A sampled government link that answers 404 or 410 is an item needing
-#   attention (listed in it, up to ten) and a notice; the run stays ok and
-#   the site keeps its link. A link sample that fails, or that its step's
+# - A sampled government link that answers 404 or 410 is a notice the first
+#   night its record is found gone, naming the record without the address,
+#   and nothing after; the run stays ok and the site keeps its link. It is an
+#   item needing attention only when most of one kind's links broke in one
+#   night (a changed address scheme). A link sample that fails, or that its step's
 #   time limit stops, is a notice (link_sample: failed) and stops nothing:
 #   the next night draws another sample.
 # - A fault in the retry gate, the version record, the smoke test, the expiry
@@ -959,12 +961,14 @@ jobs:
       # a time with HEAD (GET when HEAD answers 405 or 501) and the pipeline's
       # user agent, at most one retry each. After the deploy, so it never delays
       # publishing, and before the database is saved, because the checks
-      # (link_checks, kept 60 days) travel in the backup. "failed" is written
-      # first; the command replaces it with "checked N, M broken" and lists the
-      # 404s and 410s in broken.json. A broken link is an item needing
-      # attention and a line in the daily check's email; the run stays ok. The
-      # command starts no check after eight minutes, so it writes what it
-      # checked inside the step's limit. Never stops the run.
+      # (link_checks, kept 60 days, and links_gone, kept for good) travel in the
+      # backup. "failed" is written first; the command replaces it with
+      # "checked N, M broken" and lists the 404s and 410s in broken.json, and
+      # writes each record found gone into links_gone. "Write the run status"
+      # reads links_gone for the records found since the 06:00 UTC daily check
+      # and names them in one line of its email, without addresses; the run
+      # stays ok. The command starts no check after eight minutes, so it
+      # writes what it checked inside the step's limit. Never stops the run.
       - name: Sample the outbound links
         id: link_sample
         if: ${{ !cancelled() && steps.verify.outputs.db_ok == 'true' }}
@@ -1624,9 +1628,13 @@ jobs:
       # intraday_lookup_bytes is the size of the lookup saved tonight (null
       # when none was), an integer beside the outcome string, which stays as
       # it was. link_sample is the link sample's outcome ("checked N, M
-      # broken", "failed" or "not run") and link_sample_broken the links that
-      # answered 404 or 410 (an item needing attention and a notice; a failed
-      # sample is a notice). organization_review is the semi-monthly
+      # broken", "failed" or "not run"), link_sample_broken the links that
+      # answered 404 or 410, link_sample_gone the records found gone since
+      # the 06:00 UTC daily check (read from the database; a notice naming
+      # them; a failed sample is a notice) and
+      # link_sample_hosts the links that answered and broke by kind and host
+      # (an item needing attention when most of one kind's links to one host
+      # broke). organization_review is the semi-monthly
       # organization review's outcome ("saved", "failed", "no file", "not
       # due" or "not run"); on a due night its headline counts and R2 object
       # are a notice. funnel is the account funnel save's outcome word

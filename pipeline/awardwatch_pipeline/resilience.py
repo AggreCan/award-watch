@@ -919,23 +919,37 @@ def run_checks(today: date, env: Mapping[str, str], http: Any, *, domain: str, n
 
 ISSUE_TITLE = "Nightly run needs attention"
 ISSUE_LABEL = "run-attention"
-# The broken links the item names; status.json's link_sample_broken has the rest.
-LINK_ITEM_MAX = 10
+# A changed address scheme: one kind's sampled links to one host broken in
+# one night, at least SCHEME_MIN of them and SCHEME_SHARE of those that
+# answered. By host, since a tender or award is checked on either language's
+# host (about half of a kind's 7 links each) and one host can change alone;
+# 3 because a host's half is often 3 links. The sample found 0 or 1 broken a
+# night from 2026-11-22 to 12-01. A record gone at its source is a notice
+# (nightly.gone_notice), never an item: the site keeps its link, and there is
+# nothing to fix.
+SCHEME_MIN = 3
+SCHEME_SHARE = 0.75
 
 
-def link_item(broken: Any) -> str | None:
-    """The item for the nightly link sample's links that answered 404 or 410
-    (status.json link_sample_broken): up to LINK_ITEM_MAX of them, each with
-    its kind, record reference, status and address; None when there are none."""
-    entries = [b for b in broken if isinstance(b, dict) and isinstance(b.get("url"), str)] \
-        if isinstance(broken, list) else []
-    if not entries:
+def scheme_item(hosts: Any) -> str | None:
+    """The item for a night when most of one kind's sampled links to one host answered 404 or 410
+    (status.json link_sample_hosts, keyed "tender achatscanada.canada.ca"): the address the site builds there
+    has likely changed. Names the kinds, hosts and counts, never an address (the item goes to the
+    run-attention issue and its email); None when none did."""
+    if not isinstance(hosts, dict):
         return None
-    named = "; ".join(f"{b.get('kind')} {b.get('ref')} ({b.get('status')}) {b['url']}" for b in entries[:LINK_ITEM_MAX])
-    rest = len(entries) - LINK_ITEM_MAX
-    more = f"; and {rest} more in status.json (link_sample_broken)" if rest > 0 else ""
-    return (f"Outbound links: {len(entries)} sampled government link{'s' if len(entries) != 1 else ''} answered "
-            f"404 or 410 at the source (the site keeps its links, since a page may come back): {named}{more}")
+    hit = []
+    for name, counts in sorted(hosts.items()):
+        answered = counts.get("answered") if isinstance(counts, dict) else None
+        broken = counts.get("broken") if isinstance(counts, dict) else None
+        if (isinstance(name, str) and isinstance(answered, int) and isinstance(broken, int)
+                and broken >= SCHEME_MIN and broken >= SCHEME_SHARE * answered):
+            kind, _, host = name.partition(" ")
+            hit.append(f"{broken} of {answered} {kind} links" + (f" to {host}" if host else ""))
+    if not hit:
+        return None
+    return (f"Outbound links: {', '.join(hit)} sampled tonight answered 404 or 410, so the address the site builds "
+            "may have changed; status.json link_sample_broken has the addresses")
 
 
 # The four checks the nightly's tests job runs on main, by the names its
@@ -1081,9 +1095,9 @@ def attention_items(status: Any) -> list[str]:
     indexnow_outcome = status.get("indexnow")
     if isinstance(indexnow_outcome, str) and indexnow_outcome.startswith("rejected"):
         items.append("IndexNow: rejected; check the key file")
-    links = link_item(status.get("link_sample_broken"))
-    if links:
-        items.append(links)
+    scheme = scheme_item(status.get("link_sample_hosts"))
+    if scheme:
+        items.append(scheme)
     # "saved" and "not due" say nothing; only an export or upload that failed.
     if status.get("accounts_backup") == "failed":
         items.append("Accounts database backup: the weekly export failed, so the newest copy in R2 "

@@ -31,6 +31,63 @@ instrument at one delivery point. The columns read are the dictionary's:
 the dates, the delivery point code or the legal name is refused before
 anything is written.
 
+On 2026-12-04 PSPC renamed every column, and the dictionary names each old
+column beside its new one: `Agreement-nbr_No-accord` (was
+`agreement-number`), `Agreement-type_Type-accord_eng` and `_fra`,
+`Award-date_Date-attribution`, `Expiry-date_Date-expiration`,
+`File-updated_Fichier-mis-a-jour` (was `date-file-published`),
+`Delivery-code_Code-livraison`, `Delivery-regions_Regions-livraison_eng` and
+`_fra`, `Supplier-legal-name_Nom-legal-fournisseur`,
+`Supplier-op-name_Nom-comm-fournisseur`,
+`Supplier-standard-name_Nom-normal-fournisseur`,
+`End-user-name_Nom-utilisateur-final_eng` and `_fra`,
+`SOSA-title_Titre-OCAMA_eng` and `_fra`, and `UNSPSC`, `UNSPSC-desc_eng` and
+`_fra` for the commodity. It added
+`Procurement-cat_Cat-approvisionnement_eng` and `_fra` (goods, services,
+construction services), which the stage does not read. `sosa.ALIASES` maps
+each new name to the old one, so the stage reads both layouts. Compared
+with the copy of 2026-10-16, the values changed in these ways:
+
+- The commodity names come without their codes, one name a code in the
+  codes' order (`Civil engineering; Marine engineering` beside
+  `81101500; 81101606`). `sosa.commodity_names` pairs them by position when
+  the counts match, and leaves the codes unnamed when they do not.
+- Thirty agreement numbers lost the `-ACM_<digits>` tail the earlier files
+  gave them (`CW2306314-ACM_176664527` is now `CW2306314`). When a file
+  names an instrument the tables lack, and the tables hold exactly one with
+  that number and such a tail, the stage moves the instrument and its
+  holders to the new number (`sosa._adopt_renumbered`), so its first-seen
+  date stays and its holders are not reported lost and gained. Its past
+  events keep the old number. The site answers the old address
+  (`/instruments/CW2306314-ACM_176664527`) with a redirect to the new one,
+  so a link in an earlier watch email still opens the instrument.
+- A supplier name that broke across lines has `|` at the break, where the
+  earlier files had spaces (`Kathy's |Catering`). The stage reads it as a
+  space in the legal, operating and standardized names (`sosa.name_text`).
+- About twenty legal names are spelled afresh (`Parkland Corporation` is now
+  `PARKLAND CORPORATION/CORPORATION PARKLAND`, and `GAT INTL. Localization
+  Services Inc.` is now `Gat Intl. Localization Services Inc. / Services de
+  Localisation Gat Intl. Inc.`), and the file lists instruments awarded as
+  far back as 2015 that the October copy did not.
+- `File-updated_Fichier-mis-a-jour` holds a time after the date
+  (`2026-12-04 01:38:07`); the stage reads the date.
+
+A changed name is a changed holder key, and a newly listed old instrument
+would read as a new award, so the first file applied under a new layout is
+applied quietly: `sosa.LAYOUT` is part of `sosa.KEYS_VERSION`, and a file
+applied under a different `KEYS_VERSION` moves its rows to their new keys,
+deletes the rows it lacks and writes no gained or lost event. A holder whose
+name changed starts a new first-seen date, and the gains and losses between
+the last file of the earlier layout (2026-10-29) and the first of this one
+are not reported as events; the pages show the holders as the file lists
+them.
+
+The stage remembers a copy it refused for its layout and does not read it
+again until the publisher changes it. `sosa.LAYOUT` (passed as
+`sosa.SPEC.layout`) names the layouts the stage reads, and a copy refused
+under an earlier name is downloaded and read again the next night
+(`contracts.refresh`).
+
 The file as published in 2026 departs from the dictionary
 in three ways, and the stage reads both forms:
 
@@ -75,7 +132,7 @@ with verification and the host name check still on.
 | Table | One row per |
 |---|---|
 | `sosa_instruments` | agreement number: type, descriptions, GSIN, end user (and its buyer id when a source has named it so), start, expiry, the stem, the inherited segments, the RFSO notice, active holders and persons withheld, first and last file, how many files moved the expiry |
-| `sosa_holders` | supplier, instrument and delivery point: the names, the resolved organization, first and last file, files missing in a row, when and why it was marked lost |
+| `sosa_holders` | supplier, instrument and delivery point: the names, the resolved organization, first and last file, files missing in a row and the date of the first of them, when and why it was marked lost |
 | `sosa_callups` | instrument and holder organization ('' for any other vendor): published contract rows naming the instrument over ten fiscal years, their counted value, rows without one |
 | `sosa_events` | gain (kind 12) or loss (kind 13) of an instrument in a region by an organization |
 
@@ -98,10 +155,18 @@ with verification and the host name check still on.
   name names no profile is shown unlinked.
 - Gained: a row first seen in a file after the first file applied. The first
   file writes no gained events, and lost events start after the second.
-- Lost: a row absent from two files in a row (one absence is not a loss), or
-  whose instrument's expiry has passed. A lost row is kept 90 days, marked,
-  then deleted; an instrument left with no row goes with it. A row that
-  comes back into a later file is held again, with no new event.
+- Lost: a row absent from two files in a row, the first of them at least
+  seven days before the latest (`LOST_AFTER_FILES`, `LOST_AFTER_DAYS`,
+  `sosa_holders.missing_since`), or whose instrument's expiry has passed.
+  One absence is not a loss, and two files a day apart are no more than
+  one, after weeks without a file too. The file came about weekly until
+  2026-10-29 and three times on 2026-12-04, so the rule does not count on a
+  week between files. A row first listed on an instrument whose expiry has
+  already passed was never held: it is stored lost by expiry, with no
+  event (the file of 2026-12-04 lists instruments that expired as early as
+  2018). A lost row is kept 90 days, marked, then deleted; an instrument
+  left with no row goes with it. A row that comes back into a later file is
+  held again, with no new event.
 - Segments. The dictionary's file carried a GSIN; the current one carries
   UNSPSC commodity codes, which the pages show with their names but which
   do not set the segments. An instrument inherits the

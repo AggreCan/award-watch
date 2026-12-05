@@ -9,7 +9,19 @@ one row per supplier, instrument and delivery point. It keeps no history, so
 the history is what sosa_instruments and sosa_holders keep of each week's
 file.
 
-Cadence. The file is published weekly. The stage asks every night with a
+Layouts. On 2026-12-04 PSPC renamed every column (agreement-number became
+Agreement-nbr_No-accord; the dictionary notes each old name) and added a
+procurement category, which is not read. ALIASES maps the new names to the
+old ones the code reads, so both layouts load. The same file writes thirty
+agreement numbers without the "-ACM_<digits>" tail earlier files gave them,
+which apply moves to their new numbers (_adopt_renumbered); writes '|' where
+a supplier name broke across lines (name_text); and spells about twenty legal
+names afresh, so the first file applied under a new LAYOUT is applied
+quietly (KEYS_VERSION).
+
+Cadence. The file was published about weekly until 2026-10-29; on 2026-12-04
+it changed three times in a day, so the rules below do not count on a week
+between files. The stage asks every night with a
 conditional request (contracts.refresh, the machinery of the contracts and
 grants stages; no stand-in copy is named, so a refusal fails the stage) and
 applies a file only when its date-file-published differs from the one last
@@ -33,8 +45,10 @@ Rules (pro-features section 5, docs/sosa.md):
 * Gained: a row whose first_seen is the file's publication date, after the
   first file loaded (the first load writes no gained events, or every
   organization would gain everything it holds at once). Lost: absent from
-  LOST_AFTER_FILES files in a row (one file's absence is not a loss: a weekly
-  extract can drop a row and restore it), or its instrument's expiry passed.
+  LOST_AFTER_FILES files in a row, the first of them at least
+  LOST_AFTER_DAYS days before the last (one file's absence is not a loss: an
+  extract can drop a row and restore it, and two files a day apart are no
+  more than one), or its instrument's expiry passed.
   A lost row is kept LOST_KEEP_DAYS days, marked, then deleted.
 * A file whose holder rows fall by more than HOLD_FALL from the last file
   applied is held for review and nothing is marked lost; the operator
@@ -74,7 +88,11 @@ log = logging.getLogger(__name__)
 # Asked every night (20 hours, so a run that starts a little earlier than the
 # night before still asks); applied only when the publication date moved.
 CHECK_HOURS = 20
-SPEC = WeeklyFile("sosa", config.SOSA_URL, "sosa.csv", "sosa-head.csv", check_every_days=CHECK_HOURS / 24)  # type: ignore[arg-type]
+# The column sets ALIASES reads, named by the date of the newest. A copy refused before it was learned is read
+# again (contracts.refresh), and the first file applied after it changes is applied quietly (KEYS_VERSION).
+LAYOUT = "2026-12-04"
+SPEC = WeeklyFile("sosa", config.SOSA_URL, "sosa.csv", "sosa-head.csv", check_every_days=CHECK_HOURS / 24,  # type: ignore[arg-type]
+                  layout=LAYOUT)
 
 # The data dictionary's columns. The first set is what a holder row and its
 # key need: a file without one is refused before anything is written.
@@ -87,9 +105,35 @@ OPTIONAL = (
     "end-user-entity_en", "end-user-entity_fr", "sosa-description_en", "sosa-description_fr",
     "supplier-operating-name", "supplier-standardized-name",
 )
+# The names of the file published from 2026-12-04, each to the earlier name above, as the dictionary
+# (config.SOSA_DICTIONARY_URL) pairs them. The procurement category it adds is not read.
+ALIASES = {
+    "Agreement-nbr_No-accord": "agreement-number",
+    "Agreement-type_Type-accord_eng": "agreement-type_en",
+    "Agreement-type_Type-accord_fra": "agreement-type_fr",
+    "Award-date_Date-attribution": "award-date",
+    "Expiry-date_Date-expiration": "expiry-date",
+    "File-updated_Fichier-mis-a-jour": "date-file-published",
+    "Delivery-code_Code-livraison": "delivery-point-code",
+    "Supplier-legal-name_Nom-legal-fournisseur": "supplier-legal-name",
+    "UNSPSC": "commodity",
+    "UNSPSC-desc_eng": "commodity-description_en",
+    "UNSPSC-desc_fra": "commodity-description_fr",
+    "Delivery-regions_Regions-livraison_eng": "delivery-point_en",
+    "Delivery-regions_Regions-livraison_fra": "delivery-point_fr",
+    "End-user-name_Nom-utilisateur-final_eng": "end-user-entity_en",
+    "End-user-name_Nom-utilisateur-final_fra": "end-user-entity_fr",
+    "SOSA-title_Titre-OCAMA_eng": "sosa-description_en",
+    "SOSA-title_Titre-OCAMA_fra": "sosa-description_fr",
+    "Supplier-op-name_Nom-comm-fournisseur": "supplier-operating-name",
+    "Supplier-standard-name_Nom-normal-fournisseur": "supplier-standardized-name",
+}
+# The tail earlier files gave some agreement numbers (CW2306314-ACM_176664527), gone from 2026-12-04.
+RENUMBERED_RE = re.compile(r"(.+)-ACM_\d+")
 
 GAINED, LOST = 12, 13
 LOST_AFTER_FILES = 2
+LOST_AFTER_DAYS = 7
 LOST_KEEP_DAYS = 90
 EVENT_KEEP_DAYS = 400
 HOLD_FALL = 0.30
@@ -100,10 +144,11 @@ TEXT_MAX = 600
 # One instrument's commodity codes, "; " between them (about 50 UNSPSC codes), and their names.
 COMMODITY_MAX = 500
 COMMODITY_TEXT_MAX = 4000
-# The holder key depends on the name rules and the person test: when either
+# The holder key depends on the name rules, the person test and the layout
+# (the 2026-12-04 layout spelled about twenty legal names afresh): when any
 # changes, the next file is applied quietly (no events) so a re-keyed row is
 # not reported as one lost and one gained.
-KEYS_VERSION = f"{NORMALIZE_VERSION}.{matching.person_test_stamp()}"
+KEYS_VERSION = f"{NORMALIZE_VERSION}.{matching.person_test_stamp()}.{LAYOUT}"
 
 META_PUBLISHED = "sosa:published"        # the publication date of the file applied last
 META_ROWS = "sosa:rows"                  # its holder rows, which the hold rule compares
@@ -159,6 +204,14 @@ def unquote(raw: object) -> str:
     return squash(squash(raw).strip(QUOTES))
 
 
+def name_text(raw: object) -> str:
+    """A supplier name (legal, operating or standardized) with runs of white space made one. The 2026-12-04
+    layout writes '|' where a name broke across lines ("Kathy's |Catering"; earlier files wrote spaces there),
+    never between two languages, so it reads as a space: matching.first_language would keep only the part
+    before it."""
+    return re.sub(r"\s+", " ", str(raw or "").replace("|", " ")).strip()
+
+
 def type_code(type_en: object) -> str:
     """SA, NMSO, NISO, DISO, RISO, RMSO, or OTHER for a type neither its acronym nor its words name."""
     text = unquote(type_en)
@@ -194,7 +247,9 @@ def commodity_codes(raw: object) -> list[str]:
 
 def commodity_names(codes: list[str], raw: object) -> dict[str, str]:
     """Each code's name from a description field: '"25111900 - Marine craft systems; 81100000 - Engineering"'
-    names both codes. A description with no "code - name" piece is the name of a lone code."""
+    names both codes. A description with no "code - name" piece is the name of a lone code, or, as the file
+    writes it from 2026-12-04 ('Civil engineering; Marine engineering' beside '81101500; 81101606'), the names
+    of the codes in order when it has one piece a code. Otherwise a code stays unnamed."""
     text = unquote(raw)
     names: dict[str, str] = {}
     # A semicolon starts a piece only where a code and " - " follow it, so one inside a name stays.
@@ -204,6 +259,10 @@ def commodity_names(codes: list[str], raw: object) -> dict[str, str]:
             names[m.group(1)] = unquote(m.group(2))
     if not names and len(codes) == 1 and text:
         names[codes[0]] = text
+    elif not names and len(codes) > 1:
+        pieces = [unquote(p) for p in text.split(";")]
+        if len(pieces) == len(codes) and all(pieces):
+            names = dict(zip(codes, pieces))
     return names
 
 
@@ -300,6 +359,7 @@ class LoadResult:
     skipped: int = 0                 # rows without an agreement number or a name, or cut short
     gained: int = 0
     lost: int = 0
+    renumbered: int = 0              # instruments moved to the number the file now gives them (_adopt_renumbered)
     previous_rows: int = 0
     missing: list[str] = field(default_factory=list)
 
@@ -314,10 +374,10 @@ def read_file(path: Path, drops: matching.PersonDrops, result: LoadResult, *, pa
     stats = LoadStats()
     parsed = Parsed()
     published: Counter = Counter()
-    with csv_rows(path, REQUIRED, OPTIONAL, path.name, stats, partial_tail=partial_tail) as getters:
+    with csv_rows(path, REQUIRED, OPTIONAL, path.name, stats, partial_tail=partial_tail, aliases=ALIASES) as getters:
         for get in getters:
             agreement = squash(get("agreement-number"))
-            legal = matching.filed_name(matching.first_language(get("supplier-legal-name")))[0] or ""
+            legal = matching.filed_name(name_text(get("supplier-legal-name")))[0] or ""
             if not agreement or not legal or matching.is_placeholder(legal):
                 result.skipped += 1
                 continue
@@ -355,12 +415,12 @@ def read_file(path: Path, drops: matching.PersonDrops, result: LoadResult, *, pa
                 holding = Holding(agreement, key[1], region, None, None, None, _text(unquote(get("delivery-point_en")), 200),
                                   _text(unquote(get("delivery-point_fr")), 200), True)
             else:
-                operating = _text(get("supplier-operating-name"), 300)
+                operating = _text(name_text(get("supplier-operating-name")), 300)
                 if operating and matching.is_person_name(operating):
                     operating = None
                 key = (agreement, norm, region)
                 holding = Holding(agreement, norm, region, _text(legal, 300), operating,
-                                  _text(get("supplier-standardized-name"), 300), _text(unquote(get("delivery-point_en")), 200),
+                                  _text(name_text(get("supplier-standardized-name")), 300), _text(unquote(get("delivery-point_en")), 200),
                                   _text(unquote(get("delivery-point_fr")), 200), False)
             parsed.holdings[key] = holding
     result.rows = stats.rows
@@ -407,7 +467,7 @@ def _rekey(conn: sqlite3.Connection) -> int:
     rows = conn.execute("SELECT rowid, agreement_number, supplier_norm, delivery_point_code, supplier_raw FROM sosa_holders "
                         "WHERE supplier_raw IS NOT NULL").fetchall()
     for rowid, agreement, old, region, raw in rows:
-        text = matching.first_language(raw)
+        text = name_text(raw)
         norm = norm_name(text)
         if not norm:
             continue
@@ -428,6 +488,45 @@ def _rekey(conn: sqlite3.Connection) -> int:
     return moved
 
 
+def _adopt_renumbered(conn: sqlite3.Connection, parsed: Parsed) -> int:
+    """An instrument the file names by a number the tables lack, where the tables hold exactly one instrument
+    with that number and a RENUMBERED_RE tail and the file does not name that one too, takes the file's
+    number with its holders: its first_seen
+    survives and its holders are not reported lost under the old number and gained under the new. Its
+    call-ups are counted again by the upkeep; its past sosa_events keep the old number, since a changed ref
+    would give them a new identity and the records sync would carry them to the watches a second time."""
+    tails: dict[str, list[str]] = defaultdict(list)
+    for (number,) in conn.execute("SELECT agreement_number FROM sosa_instruments"):
+        m = RENUMBERED_RE.fullmatch(number)
+        if m:
+            tails[m.group(1)].append(number)
+    if not tails:
+        return 0
+    moved = 0
+    for agreement in parsed.instruments:
+        old = tails.get(agreement)
+        if not old or len(old) != 1 or old[0] in parsed.instruments:
+            continue
+        taken = conn.execute("SELECT 1 FROM sosa_instruments WHERE agreement_number = ? UNION ALL "
+                             "SELECT 1 FROM sosa_holders WHERE agreement_number = ? LIMIT 1",
+                             (agreement, agreement)).fetchone()
+        if taken:
+            continue
+        conn.execute("UPDATE sosa_instruments SET agreement_number = ? WHERE agreement_number = ?", (agreement, old[0]))
+        conn.execute("UPDATE sosa_holders SET agreement_number = ? WHERE agreement_number = ?", (agreement, old[0]))
+        conn.execute("DELETE FROM sosa_callups WHERE agreement_number = ?", (old[0],))
+        moved += 1
+    return moved
+
+
+def _days_between(earlier: str | None, later: str) -> int:
+    """Days from one ISO date to another; a missing or unreadable first date counts as long ago."""
+    try:
+        return (date.fromisoformat(later[:10]) - date.fromisoformat(str(earlier)[:10])).days
+    except ValueError:
+        return LOST_AFTER_DAYS
+
+
 def apply(conn: sqlite3.Connection, parsed: Parsed, result: LoadResult, *, today: str, quiet: bool = False) -> None:
     """Write one file's instruments and holders into the tables, with their events, in one transaction.
 
@@ -442,6 +541,7 @@ def apply(conn: sqlite3.Connection, parsed: Parsed, result: LoadResult, *, today
     try:
         if quiet:
             _rekey(conn)
+        result.renumbered = _adopt_renumbered(conn, parsed)
         for inst in parsed.instruments.values():
             prev = conn.execute("SELECT expiry FROM sosa_instruments WHERE agreement_number = ?", (inst.agreement,)).fetchone()
             values = (inst.type_en, inst.type_fr, inst.description_en, inst.description_fr, inst.commodity, inst.commodity_en,
@@ -458,8 +558,8 @@ def apply(conn: sqlite3.Connection, parsed: Parsed, result: LoadResult, *, today
                     "commodity_en = ?, commodity_fr = ?, end_user_en = ?, end_user_fr = ?, start = ?, expiry = ?, last_seen = ?, "
                     "expiry_changes = expiry_changes + ? WHERE agreement_number = ?", (*values, day, moved, inst.agreement))
         existing = {(r[0], r[1], r[2]): r for r in conn.execute(
-            "SELECT agreement_number, supplier_norm, delivery_point_code, organization_id, missing_files, lost_on, lost_why "
-            "FROM sosa_holders")}
+            "SELECT agreement_number, supplier_norm, delivery_point_code, organization_id, missing_files, lost_on, lost_why, "
+            "missing_since FROM sosa_holders")}
         for key, h in parsed.holdings.items():
             inst = parsed.instruments[h.agreement]
             oid = None if h.withheld else resolve(h.raw)
@@ -470,18 +570,21 @@ def apply(conn: sqlite3.Connection, parsed: Parsed, result: LoadResult, *, today
                 restore = row[5] is not None and not expired
                 conn.execute(
                     "UPDATE sosa_holders SET supplier_raw = ?, operating_name = ?, standardized_name = ?, delivery_point_en = ?, "
-                    "delivery_point_fr = ?, organization_id = ?, supplier_withheld = ?, last_seen = ?, missing_files = 0, "
+                    "delivery_point_fr = ?, organization_id = ?, supplier_withheld = ?, last_seen = ?, missing_files = 0, missing_since = NULL, "
                     "lost_on = CASE WHEN ? THEN NULL ELSE lost_on END, lost_why = CASE WHEN ? THEN NULL ELSE lost_why END "
                     "WHERE agreement_number = ? AND supplier_norm = ? AND delivery_point_code = ?",
                     (h.raw, h.operating, h.standardized, h.region_en, h.region_fr, oid, 1 if h.withheld else 0, day,
                      1 if restore else 0, 1 if restore else 0, *key))
                 continue
+            # A row first listed on an instrument whose expiry has passed was never held: it is stored lost by
+            # expiry, so _expire writes no loss for it either.
             conn.execute(
                 "INSERT INTO sosa_holders (agreement_number, supplier_norm, delivery_point_code, supplier_raw, operating_name, "
-                "standardized_name, delivery_point_en, delivery_point_fr, organization_id, supplier_withheld, first_seen, last_seen) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (*key, h.raw, h.operating, h.standardized, h.region_en, h.region_fr, oid, 1 if h.withheld else 0, day, day))
-            if first_load is not None and not quiet:
+                "standardized_name, delivery_point_en, delivery_point_fr, organization_id, supplier_withheld, first_seen, last_seen, "
+                "lost_on, lost_why) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*key, h.raw, h.operating, h.standardized, h.region_en, h.region_fr, oid, 1 if h.withheld else 0, day, day,
+                 today if expired else None, "expired" if expired else None))
+            if first_load is not None and not quiet and not expired:
                 result.gained += 1
             if events and oid and not expired:
                 _event(conn, GAINED, day, h.agreement, oid, h.region, inst.expiry)
@@ -493,16 +596,21 @@ def apply(conn: sqlite3.Connection, parsed: Parsed, result: LoadResult, *, today
                              "AND delivery_point_code = ?", key)
                 continue
             missing = row[4] + 1
-            if missing >= LOST_AFTER_FILES:
-                conn.execute("UPDATE sosa_holders SET missing_files = ?, lost_on = ?, lost_why = 'absent' "
-                             "WHERE agreement_number = ? AND supplier_norm = ? AND delivery_point_code = ?", (missing, day, *key))
+            # Counted from the first file that lacked it, not from last_seen: after weeks without an applied
+            # file, two files a day apart are still one day of absence. A row counted absent before the column
+            # was added starts its count now.
+            since = row[7] if row[4] and row[7] else day
+            if missing >= LOST_AFTER_FILES and _days_between(since, day) >= LOST_AFTER_DAYS:
+                conn.execute("UPDATE sosa_holders SET missing_files = ?, missing_since = ?, lost_on = ?, lost_why = 'absent' "
+                             "WHERE agreement_number = ? AND supplier_norm = ? AND delivery_point_code = ?",
+                             (missing, since, day, *key))
                 result.lost += 1
                 if row[3] and losses_reported(conn):
                     expiry = conn.execute("SELECT expiry FROM sosa_instruments WHERE agreement_number = ?", (key[0],)).fetchone()
                     _event(conn, LOST, day, key[0], row[3], key[2], expiry[0] if expiry else None, "absent")
             else:
-                conn.execute("UPDATE sosa_holders SET missing_files = ? WHERE agreement_number = ? AND supplier_norm = ? "
-                             "AND delivery_point_code = ?", (missing, *key))
+                conn.execute("UPDATE sosa_holders SET missing_files = ?, missing_since = ? WHERE agreement_number = ? "
+                             "AND supplier_norm = ? AND delivery_point_code = ?", (missing, since, *key))
         set_meta(conn, META_PUBLISHED, day)
         set_meta(conn, META_ROWS, len(parsed.holdings))
         set_meta(conn, META_FILE_ROWS, result.rows)
@@ -541,8 +649,9 @@ def load_file(conn: sqlite3.Connection, path: Path, *, today: str, drops: matchi
         return result
     apply(conn, parsed, result, today=today, quiet=quiet)
     result.state = "applied quietly" if quiet else "applied"
-    log.info("sosa: %d rows, %d holder rows, %d instruments, %d withheld, %d gained, %d lost", result.rows,
-             result.holders, result.instruments, result.withheld, result.gained, result.lost)
+    log.info("sosa: %d rows, %d holder rows, %d instruments, %d withheld, %d gained, %d lost, %d renumbered",
+             result.rows, result.holders, result.instruments, result.withheld, result.gained, result.lost,
+             result.renumbered)
     return result
 
 
@@ -754,6 +863,8 @@ class SosaResult:
                  f"file_rows={get_meta(conn, META_FILE_ROWS) or 0}"]
         if self.load is not None and self.load.state:
             parts.append(f"file={self.load.state.replace(' ', '_')}")
+        if self.load is not None and self.load.renumbered:
+            parts.append(f"renumbered={self.load.renumbered}")
         parts += [f"instruments={u.instruments}", f"holders={u.holders}", f"resolved={u.resolved}",
                   f"withheld={u.withheld}", f"with_segments={u.with_segments}", f"callups={u.callups}",
                   f"gained_week={u.gained_week}", f"lost_week={u.lost_week}"]

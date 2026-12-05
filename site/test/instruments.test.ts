@@ -14,7 +14,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { app } from "../src/index";
 import {
   HOLDERS_CSV_SQL, HOLDERS_SQL, INSTRUMENT_SQL, INSTRUMENT_STATEMENTS, commodityList, filterInstruments, instrumentPath, readInstrumentQuery,
-  sortInstruments, type InstrumentRow,
+  sortInstruments, untailed, type InstrumentRow,
 } from "../src/instruments";
 import { SOSA_PATH, guideBySlug, slugOf } from "../src/guides";
 import { guideText } from "../src/pages/guides";
@@ -277,6 +277,17 @@ describe("an instrument's page", () => {
     } finally {
       await seed();
     }
+  });
+
+  it("sends an address with the tail the file dropped on 2026-12-04 to the number without it, keeping the query", async () => {
+    const moved = await page(`${instrumentPath(`${NISO}-ACM_176664527`)}?lang=fr`);
+    expect(moved.res.status).toBe(301);
+    expect(moved.res.headers.get("Location")).toBe(`${instrumentPath(NISO)}?lang=fr`);
+    expect((await page(instrumentPath(`${RMSO}-ACM_1`))).res.headers.get("Location")).toBe(instrumentPath(RMSO));
+    // A number without the tail that the database lacks is still the page's 404.
+    expect((await page(instrumentPath("CW0000002"))).res.status).toBe(404);
+    expect(untailed("CW2306314-ACM_176664527")).toBe("CW2306314");
+    expect([untailed("CW2306314"), untailed("-ACM_1"), untailed("CW2306314-ACM_")]).toEqual([null, null, null]);
   });
 
   it("ends on the line of guides to standing offers, after the holders and before the source line, and not without an instrument", async () => {

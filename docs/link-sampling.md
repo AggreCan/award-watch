@@ -5,21 +5,22 @@ CanadaBuys notice, the contracts or grants search, the Registry of Lobbyists'
 report, the dataset on open.canada.ca. A publisher that moves or withdraws
 pages breaks those links without telling anyone. Each night, after the
 deploy, the run checks about 40 of them. A changed address scheme (every link
-of one kind answering 404) shows the night it happens; a single withdrawn
-page shows within weeks.
+of one kind to one host answering 404) shows the night it happens, as a
+failed run; a single withdrawn page shows within weeks, as one line in the
+next daily check email after it is found.
 
 The code:
 
 | Part | File |
 |---|---|
 | The draw, the checks, the record, the command `link-sample` | `pipeline/awardwatch_pipeline/link_sample.py` |
-| The table `link_checks` | `pipeline/schema.sql` |
+| The tables `link_checks` and `links_gone` | `pipeline/schema.sql` |
 | The step "Sample the outbound links" | `.github/workflows/nightly.yml` |
-| The status fields and the notice | `run_status` and `read_broken_links` in `pipeline/awardwatch_pipeline/nightly.py` |
-| The item needing attention | `link_item` in `pipeline/awardwatch_pipeline/resilience.py` |
+| The status fields and the notice | `run_status`, `read_broken_links`, `read_link_hosts`, `gone_since_check` and `gone_notice` in `pipeline/awardwatch_pipeline/nightly.py` |
+| The item for a changed address scheme | `scheme_item` in `pipeline/awardwatch_pipeline/resilience.py` |
 | The tests (the network faked) | `pipeline/tests/test_link_sample.py`, and the link sample's tests in `test_nightly.py` and `test_resilience.py` |
 
-Nothing needs setting up. The table comes from the schema's `CREATE TABLE IF
+Nothing needs setting up. The tables come from the schema's `CREATE TABLE IF
 NOT EXISTS` the first time the run opens the database, and the step needs no
 secret.
 
@@ -102,8 +103,9 @@ back, and the record still names its source.
 |---|---|
 | `link_checks` (the pipeline database) | one row per check: `checked_at` (one value for a night), `data_date`, `kind`, `record_ref`, `url`, `method` (HEAD or GET), `status` (NULL when no answer came), `error` (the exception's name), `elapsed_ms`, `attempts` (1 or 2). Rows older than 60 days (`RETENTION_DAYS`) are deleted when the next night's rows are written. The table travels in the database backup and is never exported. |
 | `data/out/links/last_outcome.txt` | `checked N, M broken`, with `, K with no answer` and `, J not checked (time limit)` when there are any. The step writes `failed` before the command starts, so a step stopped by its time limit or a fault reads as failed. |
-| `data/out/links/broken.json` | `{data_date, checked_at, checked, broken: [{kind, ref, url, status}]}`; deleted at the start of a run, so a run that stops leaves none. |
-| `status.json` | `link_sample` (the outcome line, `failed` or `not run`) and `link_sample_broken` (the broken links, at most 100). |
+| `links_gone` (the pipeline database) | one row per record whose page a night found gone: `kind`, `record_ref`, the `url` and `status` found first, `found_at`, `data_date`. Written the first night only (`note_gone`), kept for good, so a record is named once even when it is found gone again after its `link_checks` rows are deleted. Each night it also takes the 404 and 410 rows `link_checks` holds from earlier nights, earliest first, so a record found gone before the table existed keeps its first night. Never exported. |
+| `data/out/links/broken.json` | `{data_date, checked_at, checked, broken: [{kind, ref, url, status, first}], by_host: {"<kind> <host>": {answered, broken}}}`; `first` is true when this run found the record gone first; the notice does not read it. Deleted at the start of a run, so a run that stops leaves none. |
+| `status.json` | `link_sample` (the outcome line, `failed` or `not run`), `link_sample_broken` (the broken links, at most 100) and `link_sample_hosts` (the links that answered and broke, by kind and host), and `link_sample_gone` (the records `links_gone` holds as found since the last daily check, read from the database by the status step). |
 
 `record_ref` names the record the link belongs to: a notice's reference,
 `<department>:<reference>` for a contract or grant, a communication number,
@@ -111,16 +113,34 @@ back, and the record still names its source.
 
 ## Where it shows
 
-- Broken links are one item needing attention, naming up to ten of them
-  with their kind, record and status (the rest are in `status.json`). The
-  run's last step fails, so GitHub's failed-run email goes out, and the
-  run-attention issue lists the item. They are also one notice,
-  `link_sample: N of tonight's sampled government links answered 404 or 410;
-  the run-attention issue lists the addresses`, which goes to `LAST_RUN.md`
-  and is the line in the site's daily check email (`site/src/watchdog.ts`
-  prints every notice of the last run). The run's `ok` stays true, so the
-  retry schedules do not run the refresh again: a retry would find the same
-  pages missing.
+- The records found gone since the site's daily check last ran (06:00 UTC,
+  `config.DAILY_CHECK_HOUR_UTC`, the hour of `WATCHDOG_CRON`) are one
+  notice, `link_sample: no longer found at the source (404 or 410), named
+  this once: tender PW-_PWU-404-12327`, naming up to ten by kind and
+  reference (the rest are in `status.json`). It goes to `LAST_RUN.md` and
+  is the line in the daily check email (`site/src/watchdog.ts` prints every
+  notice of the last run). The address is left out, since it no longer
+  answers, so no email carries a dead link. The status step reads the
+  records from `links_gone` (`nightly.gone_since_check`), so every status
+  written before the next check names them, whichever run wrote it and
+  whatever its sample drew: a retry, or a run started by hand after
+  midnight, still names what the 12:30 run found. A record found before the
+  last check, in either language, is in an email already and is not named
+  again. A run in progress across 06:00 UTC can miss one: what it finds
+  before 06:00 and writes after the check has run is named by no email. The run's
+  `ok` stays true and its last step passes, so no failed-run email goes out
+  and the retry schedules do not run the refresh again: a retry would find
+  the same pages missing.
+- Most of one kind's links to one host broken in one night (at least 3 of
+  them, and at least three quarters of those that answered: `SCHEME_MIN`,
+  `SCHEME_SHARE`) is one item needing attention, `Outbound links: 4 of 4
+  tender links to achatscanada.canada.ca sampled tonight answered 404 or
+  410, so the address the site builds may have changed`. It counts by host
+  because a tender or award is checked on either language's host, about
+  half of each, and one host can change its addresses alone. That is a
+  fault on the site's side, so the run's last step fails, GitHub's
+  failed-run email goes out and the run-attention issue lists the item. The
+  item names no address either; `status.json` has them.
 - A sample that did not finish (`link_sample: failed`) is the notice
   `the sample of outbound government links did not finish; the next run
   draws another`. It is never an item needing attention and stops nothing.
@@ -131,10 +151,10 @@ back, and the record still names its source.
 
 ## What to do with a broken link
 
-1. Open the address in a browser. A single record gone at the source (a
-   withdrawn notice, a grant record taken down) needs nothing: the site's
-   page still describes the record and names its source.
-2. Several links of one kind broken in one night, or the same kind every
+1. A single record gone at the source (a withdrawn notice, a grant record
+   taken down) needs nothing: the site's page still describes the record and
+   names its source. The notice says so once and never again.
+2. The item needing attention, or records of one kind named night after
    night, mean the publisher changed its address scheme. Find the new form
    on the publisher's site, then change the builder in
    `site/src/pages/shared.tsx` (or `buyers.tsx` and `data.tsx` for the

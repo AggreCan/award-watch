@@ -163,8 +163,8 @@ PERSON_TEST_KEY = "person_test_version"
 SKIP_KEY_PATTERNS = (
     "canadabuys:%:sha256", "canadabuys:%:etag", "canadabuys:%:last_modified", "canadabuys:%:read_at",
     *(f"{stage}:{item}" for stage in ("contracts", "grants", "lobbying")
-      for item in ("sha256", "etag", "last_modified", "read_at", "rejected", "rejected_sha256", "seed_sha256",
-                   "archive_sha256")),
+      for item in ("sha256", "etag", "last_modified", "read_at", "rejected", "rejected_sha256", "rejected_layout",
+                   "seed_sha256", "archive_sha256")),
     "contracts_loaded_at", "grants_loaded_at", "lobbying_loaded_at",
 )
 # The CanadaBuys stages whose legacy file is to be read again (canadabuys.plan

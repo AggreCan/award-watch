@@ -21,7 +21,9 @@ rewritten whole in one transaction that commits only once the whole file has
 been read: a missing required column (checked before anything is written) or
 any failure part way leaves the previous rows in place and fails the stage. A
 copy refused for its layout is remembered by its validators and checksum, so
-the same bytes are not downloaded and refused again on every retry. A stage
+the same bytes are not downloaded and refused again on every retry, until the
+loader's layout name (WeeklyFile.layout) changes: then the copy is read again
+the next night. A stage
 may name a stand-in: another copy of the file (the operator's own download,
 the Internet Archive's capture), read only when the host refuses the download
 (refresh, _read_stand_in).
@@ -127,6 +129,10 @@ class WeeklyFile:
     file_name: str
     sample_name: str
     check_every_days: int = CHECK_EVERY_DAYS
+    # The layouts the loader reads, named; changed when the loader learns a new
+    # one, so a copy refused under the old name is downloaded and read again
+    # (refresh) instead of refused from memory until the publisher changes it.
+    layout: str = ""
 
     def key(self, item: str) -> str:
         return f"{self.stage}:{item}"
@@ -235,14 +241,17 @@ def _ends_with_newline(path: Path) -> bool:
 
 @contextmanager
 def csv_rows(path: Path, required: tuple[str, ...], optional: tuple[str, ...], label: str, stats: LoadStats,
-             *, partial_tail: bool = False) -> Iterator[Iterator[Callable[[str], str]]]:
+             *, partial_tail: bool = False,
+             aliases: dict[str, str] | None = None) -> Iterator[Iterator[Callable[[str], str]]]:
     """The file's rows as getters, after the header is checked; raises LayoutError before any row is read.
 
     A row with fewer or more fields than the header is skipped and counted,
     since a row that lost or gained a field cannot be read column by column.
     partial_tail is for the samples, byte-cut heads of the real files: when
     the file does not end with a line break its last row is cut somewhere,
-    possibly inside its last field, and it is skipped too.
+    possibly inside its last field, and it is skipped too. aliases maps a
+    header a publisher renamed to the name the loader reads it by, so a
+    loader reads both layouts with one set of names.
     """
     cut_tail = partial_tail and not _ends_with_newline(path)
     # Descriptions run long; the default limit is 128 KiB.
@@ -251,6 +260,8 @@ def csv_rows(path: Path, required: tuple[str, ...], optional: tuple[str, ...], l
     with path.open(encoding="utf-8-sig", errors="replace", newline="") as fh:
         reader = csv.DictReader(fh)
         headers = [h.strip() for h in reader.fieldnames or []]
+        if aliases:
+            headers = [aliases.get(h, h) for h in headers]
         reader.fieldnames = headers
         lacking = [c for c in required if c not in headers]
         if lacking:
@@ -326,6 +337,14 @@ def refresh(conn: sqlite3.Connection, client: PoliteClient | None, spec: WeeklyF
     if age is not None and age < spec.check_every_days * 24:
         return "not due", None
     rejected = get_meta(conn, spec.key("rejected"))
+    if rejected and (get_meta(conn, spec.key("rejected_layout")) or "") != spec.layout:
+        # The loader learned a layout after it refused this copy: forget the
+        # refusal and the copy's validators, so tonight downloads the copy and
+        # reads it again rather than refusing it from memory.
+        _clear_rejected(conn, spec)
+        conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (spec.key("etag"), spec.key("last_modified")))
+        conn.commit()
+        rejected = None
     path = (work_dir or config.WORK_DIR) / spec.file_name
     try:
         try:
@@ -365,6 +384,7 @@ def refresh(conn: sqlite3.Connection, client: PoliteClient | None, spec: WeeklyF
             # is answered 304 instead of downloading the same file again.
             set_meta(conn, spec.key("rejected"), str(exc)[:500])
             set_meta(conn, spec.key("rejected_sha256"), digest)
+            set_meta(conn, spec.key("rejected_layout"), spec.layout)
             _record_validators(conn, spec, got.etag, got.last_modified)
             conn.commit()
             raise
@@ -426,7 +446,8 @@ def _clear_stand_ins(conn: sqlite3.Connection, spec: WeeklyFile) -> None:
 
 
 def _clear_rejected(conn: sqlite3.Connection, spec: WeeklyFile) -> None:
-    conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (spec.key("rejected"), spec.key("rejected_sha256")))
+    conn.execute("DELETE FROM meta WHERE key IN (?, ?, ?)",
+                 (spec.key("rejected"), spec.key("rejected_sha256"), spec.key("rejected_layout")))
 
 
 def _record_validators(conn: sqlite3.Connection, spec: WeeklyFile, etag: str | None, last_modified: str | None) -> None:

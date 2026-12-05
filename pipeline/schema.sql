@@ -969,6 +969,21 @@ CREATE TABLE IF NOT EXISTS link_checks (
   attempts INTEGER NOT NULL                      -- 1, or 2 after a retry
 );
 
+-- The records whose government page a night's sample found gone (404 or 410),
+-- one row per record, written the first night it is found: the run's notice
+-- names a record once, never again (link_sample.note_gone). Kept for good, so
+-- a page found gone again after link_checks has dropped its rows is still not
+-- named twice. Never exported.
+CREATE TABLE IF NOT EXISTS links_gone (
+  kind TEXT NOT NULL,                            -- as link_checks.kind
+  record_ref TEXT NOT NULL,                      -- as link_checks.record_ref
+  url TEXT NOT NULL,                             -- the address found gone first (a notice has one in each language)
+  status INTEGER NOT NULL,                       -- 404 or 410
+  found_at TEXT NOT NULL,                        -- the night's checked_at
+  data_date TEXT NOT NULL,
+  PRIMARY KEY (kind, record_ref)
+);
+
 -- ---------------------------------------------------------------------------
 -- Visitor submissions: the only tables the D1 database of the site holds.
 -- ---------------------------------------------------------------------------
@@ -1107,7 +1122,9 @@ CREATE TABLE IF NOT EXISTS sosa_holders (
   supplier_withheld INTEGER NOT NULL DEFAULT 0,  -- 1: the name reads as a person (matching.is_person_name)
   first_seen TEXT NOT NULL,                      -- the publication date of the file the row first appeared in
   last_seen TEXT NOT NULL,                       -- the publication date of the last file that held it
-  missing_files INTEGER NOT NULL DEFAULT 0,      -- files in a row that lacked it; 2 means lost
+  missing_files INTEGER NOT NULL DEFAULT 0,      -- files in a row that lacked it
+  missing_since TEXT,                            -- the publication date of the first of them; NULL while in the file.
+                                                 -- Lost at sosa.LOST_AFTER_FILES files and LOST_AFTER_DAYS since this.
   lost_on TEXT,                                  -- the date it was marked lost (two files without it, or the expiry
                                                  -- passed); NULL while held. Deleted sosa.LOST_KEEP_DAYS later.
   lost_why TEXT,                                 -- absent | expired
